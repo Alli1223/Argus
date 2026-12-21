@@ -65,8 +65,9 @@ public static class WebhookPayloads
         [
             $"Hosts: {ReportText.Hosts(report)}",
             $"Alerts raised: {ReportText.Raised(report.AlertsRaised)}",
-            $"Firing now: {report.FiringCount}",
         ];
+        lines.AddRange(ReportText.Usage(report).Select(line => $"{line.Label}: {line.Value}"));
+        lines.Add($"Firing now: {report.FiringCount}");
         lines.AddRange(report.Firing.Take(5).Select(alert => $"• [{alert.Severity}] {alert.Title}"));
         if (report.FiringCount > 5)
         {

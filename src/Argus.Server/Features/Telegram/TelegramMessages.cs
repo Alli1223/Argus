@@ -68,6 +68,11 @@ public static class TelegramMessages
         text.Append("<b>").Append(Escape($"{ReportText.Title(report)}: {ReportText.Headline(report)}")).Append("</b>\n");
         text.Append(Escape($"Hosts: {ReportText.Hosts(report)}")).Append('\n');
         text.Append(Escape($"Alerts raised: {ReportText.Raised(report.AlertsRaised)}")).Append('\n');
+        foreach (var (label, value) in ReportText.Usage(report))
+        {
+            text.Append(Escape($"{label}: {value}")).Append('\n');
+        }
+
         text.Append(Escape($"Firing now: {report.FiringCount}"));
         foreach (var alert in report.Firing.Take(5))
         {

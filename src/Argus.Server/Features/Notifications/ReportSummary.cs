@@ -6,6 +6,7 @@ using Argus.Server.Features.Agents;
 using Argus.Server.Features.Alerts;
 using Argus.Server.Features.Hosts;
 using Argus.Server.Features.Metrics;
+using Argus.Server.Features.Summary;
 using Dapper;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -24,7 +25,8 @@ public sealed record ReportSummary(
     int FiringCount,
     IReadOnlyList<ReportAlert> Firing,
     IReadOnlyList<ReportHost> Hosts,
-    IReadOnlyList<ReportServiceFailure> FailedServices)
+    IReadOnlyList<ReportServiceFailure> FailedServices,
+    ReportUsage? Usage = null)
 {
     /// <summary>The most alerts, hosts or services a report lists; the counts still cover them all.</summary>
     public const int MaxListed = 50;
@@ -57,20 +59,46 @@ public sealed record ReportHost(
     double? CpuPeak,
     double? MemoryAverage,
     double? FullestDiskPercent,
-    int AlertsRaised);
+    int AlertsRaised,
+    double? DiskWriteBytes = null,
+    double? DiskReadBytes = null,
+    double? NetworkReceivedBytes = null,
+    double? NetworkSentBytes = null);
+
+/// <summary>
+/// What the hosts wrote, read and moved in the period, beside the period before it and the average of the
+/// <paramref name="AveragedPeriods"/> before it that had readings (up to a week of days, or four weeks).
+/// </summary>
+public sealed record ReportUsage(ReportTotals Period, ReportTotals? Previous, ReportTotals? Average, int AveragedPeriods);
+
+/// <summary>Bytes over one period, for all the hosts together; internet traffic comes from UniFi gateways.</summary>
+public sealed record ReportTotals(
+    double? DiskWriteBytes,
+    double? DiskReadBytes,
+    double? NetworkReceivedBytes,
+    double? NetworkSentBytes,
+    double? InternetDownloadedBytes,
+    double? InternetUploadedBytes);
 
 public sealed record ReportServiceFailure(string HostName, string Service, DateTimeOffset Since);
 
-/// <summary>Gathers what a report says: alerts raised in the period, averages from the hourly rollup, and the state now.</summary>
-public sealed class ReportBuilder(ArgusDbContext db, NpgsqlDataSource dataSource, TimeSeriesQueries series, IOptions<AgentOptions> agents)
+/// <summary>
+/// Gathers what a report says: alerts raised in the period, usage from the hourly rollup compared with
+/// earlier periods, and the state now.
+/// </summary>
+public sealed class ReportBuilder(
+    ArgusDbContext db, NpgsqlDataSource dataSource, TimeSeriesQueries series, SummaryQueries summaries, IOptions<AgentOptions> agents)
 {
+    /// <summary>How many earlier periods the average covers: a week of days, or four weeks.</summary>
+    public static int ComparedPeriods(ReportKind kind) => kind == ReportKind.Daily ? 7 : 4;
+
     public async Task<ReportSummary> BuildAsync(
         Guid ownerId, ReportKind kind, DateTimeOffset to, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var from = to - ReportSchedule.Length(kind);
         var hosts = await db.Hosts.AsNoTracking()
             .Where(host => host.OwnerId == ownerId)
-            .Select(host => new { host.Id, host.DisplayName, host.LastSeenAt })
+            .Select(host => new { host.Id, host.DisplayName, host.LastSeenAt, host.CreatedAt })
             .ToListAsync(cancellationToken);
         var hostIds = hosts.Select(host => host.Id).ToArray();
 
@@ -88,23 +116,19 @@ public sealed class ReportBuilder(ArgusDbContext db, NpgsqlDataSource dataSource
             .ThenBy(alert => alert.FiredAt)
             .ToList();
 
-        Dictionary<Guid, UsageRow> usage;
+        // The period itself is 0; the ones before it, back to the start of the average, follow.
+        var length = ReportSchedule.Length(kind);
+        var periods = await summaries.GetAsync(
+            hosts.ToDictionary(host => host.Id, host => host.CreatedAt),
+            [.. Enumerable.Range(0, ComparedPeriods(kind) + 1).Select(n => new PeriodBounds(n, from - n * length, to - n * length))],
+            TimeSpan.FromSeconds(agents.Value.CollectionIntervalSeconds),
+            now,
+            cancellationToken);
+        var usage = periods[0].Hosts.ToDictionary(host => host.HostId, host => host.Stats);
+
         List<ServiceRow> failures;
         await using (var connection = await dataSource.OpenConnectionAsync(cancellationToken))
         {
-            usage = (await connection.QueryAsync<UsageRow>(new CommandDefinition("""
-                    SELECT host_id,
-                           avg(cpu_usage_pct)                                     AS cpu_average,
-                           max(cpu_usage_pct_max)                                 AS cpu_peak,
-                           avg(mem_used_bytes / NULLIF(mem_total_bytes, 0) * 100) AS memory_average
-                    FROM host_metrics_1h
-                    WHERE host_id = ANY(@host_ids) AND bucket >= @from AND bucket < @to
-                    GROUP BY host_id
-                    """,
-                    new { host_ids = hostIds, from, to },
-                    cancellationToken: cancellationToken)))
-                .ToDictionary(row => row.HostId);
-
             failures = [.. await connection.QueryAsync<ServiceRow>(new CommandDefinition(
                 "SELECT host_id, service, since FROM host_service_failures WHERE host_id = ANY(@host_ids) ORDER BY since, service",
                 new { host_ids = hostIds },
@@ -119,11 +143,15 @@ public sealed class ReportBuilder(ArgusDbContext db, NpgsqlDataSource dataSource
             .Select(host => new ReportHost(
                 host.DisplayName,
                 HostAccess.StatusOf(host.LastSeenAt, now, agents.Value) == HostStatus.Online,
-                usage.GetValueOrDefault(host.Id)?.CpuAverage,
-                usage.GetValueOrDefault(host.Id)?.CpuPeak,
-                usage.GetValueOrDefault(host.Id)?.MemoryAverage,
+                usage.GetValueOrDefault(host.Id)?.CpuAveragePercent,
+                usage.GetValueOrDefault(host.Id)?.CpuPeakPercent,
+                usage.GetValueOrDefault(host.Id)?.MemoryAveragePercent,
                 latest.GetValueOrDefault(host.Id)?.DiskUsedPercent,
-                raised.Where(row => row.HostId == host.Id).Sum(row => row.Count)))
+                raised.Where(row => row.HostId == host.Id).Sum(row => row.Count),
+                usage.GetValueOrDefault(host.Id)?.DiskWriteBytes,
+                usage.GetValueOrDefault(host.Id)?.DiskReadBytes,
+                usage.GetValueOrDefault(host.Id)?.NetworkReceivedBytes,
+                usage.GetValueOrDefault(host.Id)?.NetworkSentBytes))
             .OrderBy(host => host.Online)
             .ThenByDescending(host => host.AlertsRaised)
             .ThenBy(host => host.Name, StringComparer.OrdinalIgnoreCase)
@@ -144,15 +172,44 @@ public sealed class ReportBuilder(ArgusDbContext db, NpgsqlDataSource dataSource
             [.. failures.Take(ReportSummary.MaxListed).Select(row => new ReportServiceFailure(
                 names.GetValueOrDefault(row.HostId, "Unknown host"),
                 row.Service,
-                new DateTimeOffset(DateTime.SpecifyKind(row.Since, DateTimeKind.Utc))))]);
+                new DateTimeOffset(DateTime.SpecifyKind(row.Since, DateTimeKind.Utc))))],
+            Compare(periods));
     }
 
-    private sealed class UsageRow
+    /// <summary>The period's totals beside the one before and the average of earlier periods with readings.</summary>
+    public static ReportUsage Compare(IReadOnlyList<UsagePeriod> periods)
     {
-        public Guid HostId { get; set; }
-        public double? CpuAverage { get; set; }
-        public double? CpuPeak { get; set; }
-        public double? MemoryAverage { get; set; }
+        static bool HasReadings(UsagePeriod period) => period.Totals.ReportingSeconds is > 0 || period.Internet is not null;
+
+        static ReportTotals Totals(UsagePeriod period) => new(
+            period.Totals.DiskWriteBytes,
+            period.Totals.DiskReadBytes,
+            period.Totals.NetworkReceivedBytes,
+            period.Totals.NetworkSentBytes,
+            period.Internet?.DownloadedBytes,
+            period.Internet?.UploadedBytes);
+
+        var earlier = periods.Skip(1).Where(HasReadings).Select(Totals).ToList();
+
+        double? Average(Func<ReportTotals, double?> value)
+        {
+            var present = earlier.Select(value).OfType<double>().ToList();
+            return present.Count == 0 ? null : present.Average();
+        }
+
+        return new ReportUsage(
+            Totals(periods[0]),
+            periods.Count > 1 && HasReadings(periods[1]) ? Totals(periods[1]) : null,
+            earlier.Count == 0
+                ? null
+                : new ReportTotals(
+                    Average(totals => totals.DiskWriteBytes),
+                    Average(totals => totals.DiskReadBytes),
+                    Average(totals => totals.NetworkReceivedBytes),
+                    Average(totals => totals.NetworkSentBytes),
+                    Average(totals => totals.InternetDownloadedBytes),
+                    Average(totals => totals.InternetUploadedBytes)),
+            earlier.Count);
     }
 
     private sealed class ServiceRow
@@ -240,6 +297,90 @@ public static class ReportText
         }
 
         return $"{tally.Total} ({string.Join(", ", parts)})";
+    }
+
+    /// <summary>
+    /// The period's traffic as labelled lines, each compared with the period before and the recent average:
+    /// "Disk written: 12.3 GB, up 20% on the day before and down 5% on the 7-day average". Figures no host
+    /// reported are left out.
+    /// </summary>
+    public static List<(string Label, string Value)> Usage(ReportSummary report)
+    {
+        if (report.Usage is not { } usage)
+        {
+            return [];
+        }
+
+        var daily = report.Kind == ReportKind.Daily;
+        var before = daily ? "the day before" : "the week before";
+        var average = usage.AveragedPeriods == 1 ? null : $"the {usage.AveragedPeriods}-{(daily ? "day" : "week")} average";
+
+        List<(string Label, string Value)> lines = [];
+        void Add(string label, Func<ReportTotals, double?> value)
+        {
+            if (value(usage.Period) is not { } now)
+            {
+                return;
+            }
+
+            List<string> comparisons = [];
+            if (usage.Previous is not null && Change(now, value(usage.Previous), before) is { } change)
+            {
+                comparisons.Add(change);
+            }
+
+            if (average is not null && usage.Average is not null && Change(now, value(usage.Average), average) is { } versus)
+            {
+                comparisons.Add(versus);
+            }
+
+            lines.Add((label, comparisons.Count == 0 ? Bytes(now) : $"{Bytes(now)}, {string.Join(" and ", comparisons)}"));
+        }
+
+        Add("Disk written", totals => totals.DiskWriteBytes);
+        Add("Disk read", totals => totals.DiskReadBytes);
+        Add("Network received", totals => totals.NetworkReceivedBytes);
+        Add("Network sent", totals => totals.NetworkSentBytes);
+        Add("Internet download", totals => totals.InternetDownloadedBytes);
+        Add("Internet upload", totals => totals.InternetUploadedBytes);
+        return lines;
+    }
+
+    /// <summary>
+    /// "up 20% on the day before", "down 5% on …" or "about the same as …"; null when there is nothing to
+    /// compare with.
+    /// </summary>
+    public static string? Change(double now, double? before, string what)
+    {
+        if (before is not > 0)
+        {
+            return null;
+        }
+
+        var percent = (now - before.Value) / before.Value * 100;
+        var size = Math.Abs(percent);
+        return size < 1
+            ? $"about the same as {what}"
+            : $"{(percent > 0 ? "up" : "down")} {size.ToString(size < 10 ? "0.#" : "0", CultureInfo.InvariantCulture)}% on {what}";
+    }
+
+    /// <summary>Bytes in binary units, as the web app shows them: "1.5 GB".</summary>
+    public static string Bytes(double? bytes)
+    {
+        if (bytes is not { } value)
+        {
+            return "–";
+        }
+
+        string[] units = ["B", "KB", "MB", "GB", "TB", "PB"];
+        var unit = 0;
+        while (Math.Abs(value) >= 1000 && unit < units.Length - 1)
+        {
+            value /= 1024;
+            unit++;
+        }
+
+        return value.ToString(unit == 0 ? "0" : "0.0", CultureInfo.InvariantCulture) + " " + units[unit];
     }
 
     public static string Percent(double? value) =>

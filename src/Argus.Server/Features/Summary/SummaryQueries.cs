@@ -38,35 +38,51 @@ public sealed class SummaryQueries(NpgsqlDataSource dataSource)
             _ => "year",
         };
 
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
-        var periods = (await connection.QueryAsync<PeriodRow>(new CommandDefinition("""
-            SELECT n AS index,
-                   local_start AT TIME ZONE @time_zone AS start,
-                   (local_start + make_interval(days => @days, months => @months, years => @years)) AT TIME ZONE @time_zone AS finish
-            FROM generate_series(0, @count - 1) AS n
-            CROSS JOIN LATERAL (
-                SELECT date_trunc(@unit, @now AT TIME ZONE @time_zone)
-                       - n * make_interval(days => @days, months => @months, years => @years) AS local_start) s
-            ORDER BY n
-            """,
-            new
-            {
-                time_zone = timeZone,
-                unit,
-                count,
-                now = now.UtcDateTime,
-                days = period == SummaryPeriod.Day ? 1 : 0,
-                months = period == SummaryPeriod.Month ? 1 : 0,
-                years = period == SummaryPeriod.Year ? 1 : 0,
-            },
-            cancellationToken: cancellationToken)))
-            .Select(row => new PeriodBounds(row.Index, Utc(row.Start), Utc(row.Finish)))
-            .ToList();
+        List<PeriodBounds> periods;
+        await using (var connection = await dataSource.OpenConnectionAsync(cancellationToken))
+        {
+            periods = (await connection.QueryAsync<PeriodRow>(new CommandDefinition("""
+                SELECT n AS index,
+                       local_start AT TIME ZONE @time_zone AS start,
+                       (local_start + make_interval(days => @days, months => @months, years => @years)) AT TIME ZONE @time_zone AS finish
+                FROM generate_series(0, @count - 1) AS n
+                CROSS JOIN LATERAL (
+                    SELECT date_trunc(@unit, @now AT TIME ZONE @time_zone)
+                           - n * make_interval(days => @days, months => @months, years => @years) AS local_start) s
+                ORDER BY n
+                """,
+                new
+                {
+                    time_zone = timeZone,
+                    unit,
+                    count,
+                    now = now.UtcDateTime,
+                    days = period == SummaryPeriod.Day ? 1 : 0,
+                    months = period == SummaryPeriod.Month ? 1 : 0,
+                    years = period == SummaryPeriod.Year ? 1 : 0,
+                },
+                cancellationToken: cancellationToken)))
+                .Select(row => new PeriodBounds(row.Index, Utc(row.Start), Utc(row.Finish)))
+                .ToList();
+        }
 
+        return await GetAsync(hosts, periods, collectionInterval, now, cancellationToken);
+    }
+
+    /// <summary>The hosts' figures over periods the caller worked out, such as a report's.</summary>
+    public async Task<List<UsagePeriod>> GetAsync(
+        IReadOnlyDictionary<Guid, DateTimeOffset> hosts,
+        IReadOnlyList<PeriodBounds> periods,
+        TimeSpan collectionInterval,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         if (hosts.Count == 0 || periods.Count == 0)
         {
             return SummaryMerge.Merge(periods, hosts, [], [], [], now);
         }
+
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
 
         var parameters = new
         {
