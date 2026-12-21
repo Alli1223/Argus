@@ -262,8 +262,8 @@ for `Slack`, `Discord` and `Webhook`, the webhook URL. `minimumSeverity` (defaul
 }
 ```
 
-Reports arrive as `report.daily` or `report.weekly` with the summary under `report`, and tests as
-`test`. Argus treats any `2xx` answer as delivered and tries other answers again later.
+Reports arrive as `report.daily` or `report.weekly` with the summary under `report` (its `usage`
+holds the period's byte totals, the period before's, and the recent average), and tests as `test`. Argus treats any `2xx` answer as delivered and tries other answers again later.
 
 ## Live updates
 

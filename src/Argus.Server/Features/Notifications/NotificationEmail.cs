@@ -120,21 +120,37 @@ public static class NotificationEmail
         var failures = report.FailedServices
             .Select(failure => $"{failure.Service} on {failure.HostName}, since {ReportText.Time(failure.Since)}")
             .ToList();
+        var usage = ReportText.Usage(report);
         var footer = $"You get this report because the notification channel \"{channelName}\" in Argus sends {(daily ? "daily" : "weekly")} reports here.";
 
         var text = new StringBuilder();
         text.AppendLine(subject).AppendLine(headline).AppendLine();
         AppendFacts(text, facts);
+        if (usage.Count > 0)
+        {
+            text.AppendLine().AppendLine("Usage");
+            AppendFacts(text, usage);
+        }
+
         AppendList(text, "Firing now", firing);
         AppendList(text, "Failed services", failures);
         AppendList(text, "Hosts", report.Hosts.Select(host =>
             $"{host.Name}: {(host.Online ? "online" : "offline")}, CPU {ReportText.Percent(host.CpuAverage)} on average " +
             $"({ReportText.Percent(host.CpuPeak)} at most), memory {ReportText.Percent(host.MemoryAverage)}, " +
-            $"fullest disk {ReportText.Percent(host.FullestDiskPercent)}, {AlertCount(host.AlertsRaised)}").ToList());
+            $"fullest disk {ReportText.Percent(host.FullestDiskPercent)}, {AlertCount(host.AlertsRaised)}" +
+            (host.DiskWriteBytes is null ? "" : $", wrote {ReportText.Bytes(host.DiskWriteBytes)}") +
+            (host.NetworkReceivedBytes is null && host.NetworkSentBytes is null
+                ? ""
+                : $", received {ReportText.Bytes(host.NetworkReceivedBytes)}, sent {ReportText.Bytes(host.NetworkSentBytes)}")).ToList());
         AppendLink(text, "Open Argus", link);
         text.AppendLine().AppendLine(footer);
 
         var body = new StringBuilder(FactsTable(facts));
+        if (usage.Count > 0)
+        {
+            body.Append(SectionHeading("Usage")).Append(FactsTable(usage));
+        }
+
         body.Append(ListSection("Firing now", firing));
         body.Append(ListSection("Failed services", failures));
         if (report.Hosts.Count > 0)
@@ -221,6 +237,8 @@ public static class NotificationEmail
               <td style="{Cell};text-align:right">{ReportText.Percent(host.CpuPeak)}</td>
               <td style="{Cell};text-align:right">{ReportText.Percent(host.MemoryAverage)}</td>
               <td style="{Cell};text-align:right">{ReportText.Percent(host.FullestDiskPercent)}</td>
+              <td style="{Cell};text-align:right;white-space:nowrap">{ReportText.Bytes(host.DiskWriteBytes)}</td>
+              <td style="{Cell};text-align:right;white-space:nowrap">{ReportText.Bytes(host.NetworkReceivedBytes)} / {ReportText.Bytes(host.NetworkSentBytes)}</td>
               <td style="{Cell};text-align:right">{host.AlertsRaised}</td>
             </tr>
             """));
@@ -233,6 +251,8 @@ public static class NotificationEmail
                 <th style="{Head};text-align:right">CPU peak</th>
                 <th style="{Head};text-align:right">Memory</th>
                 <th style="{Head};text-align:right">Fullest disk</th>
+                <th style="{Head};text-align:right">Written</th>
+                <th style="{Head};text-align:right">Network in / out</th>
                 <th style="{Head};text-align:right">Alerts</th>
               </tr>
               {rows}

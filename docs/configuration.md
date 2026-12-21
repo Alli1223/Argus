@@ -105,6 +105,11 @@ The settings below are the other way to do it, for servers set up from files alo
 
 ### Reports
 
+Daily and weekly reports list the alerts raised and firing, each host's state, and how much the hosts
+wrote to and read from disk and sent and received over the network, with internet traffic from UniFi
+gateways. Each total is compared with the day or week before and with the average of the last 7 days
+or 4 weeks.
+
 | Setting | Default | Allowed | What it does |
 | --- | --- | --- | --- |
 | `Argus:Reports:SendHourUtc` | `7` | 0–23 | The hour (UTC) reports go out. Each covers the day or week up to that hour. |

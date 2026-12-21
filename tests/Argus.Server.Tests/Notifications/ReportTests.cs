@@ -6,6 +6,7 @@ using Argus.Server.Features.Auth;
 using Argus.Server.Features.Notifications;
 using Argus.Server.Tests.Infrastructure;
 using Argus.Server.Tests.Metrics;
+using Microsoft.Extensions.DependencyInjection;
 using MimeKit;
 
 namespace Argus.Server.Tests.Notifications;
@@ -55,6 +56,27 @@ public sealed class ReportTests(NotificationsFixture app) : IClassFixture<Notifi
         Assert.Contains("- db-1: offline", report.TextBody);
         Assert.Contains("<th", report.HtmlBody);
         Assert.DoesNotContain(app.Email.SentTo("alerts-a@example.com"), IsDailyReport);
+    }
+
+    [Fact]
+    public async Task Reports_compare_usage_with_the_period_before()
+    {
+        var (ownerId, owner) = await OwnerAsync("report-c@example.com");
+        var (_, agent) = await app.RegisterHostAsync(owner, "report-c-1", "nas-1");
+
+        // A minute of readings now, and half a minute the day before.
+        await agent.SendSamplesAsync([
+            .. Enumerable.Range(1, 4).Select(i => MetricsIngestionTests.FullSample(Now.AddSeconds(-15 * i))),
+            .. Enumerable.Range(1, 2).Select(i => MetricsIngestionTests.FullSample(Now.AddDays(-1).AddSeconds(-15 * i))),
+        ]);
+
+        var report = await app.WithScopeAsync(services => services.GetRequiredService<ReportBuilder>()
+            .BuildAsync(ownerId, ReportKind.Daily, Now.AddMinutes(30), Now, Ct));
+
+        Assert.Equal((120_000.0, 60_000.0, 1), (report.Usage!.Period.DiskWriteBytes!.Value, report.Usage.Previous!.DiskWriteBytes!.Value,
+            report.Usage.AveragedPeriods));
+        Assert.Equal(400.0 * 60, Assert.Single(report.Hosts).NetworkSentBytes!.Value, precision: 3);
+        Assert.Contains(("Disk written", "117.2 KB, up 100% on the day before"), ReportText.Usage(report));
     }
 
     [Fact]
